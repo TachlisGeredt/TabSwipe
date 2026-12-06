@@ -13,6 +13,8 @@ final class DaemonRunner {
     private var activeBrowser: ActiveBrowser?
     private var signalSources: [DispatchSourceSignal] = []
     private var sessionObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var refreshRetryWorkItem: DispatchWorkItem?
 
     func run() {
         // Run as a completely invisible background agent (no Dock icon, no menu bar, no windows).
@@ -35,7 +37,9 @@ final class DaemonRunner {
     }
 
     private func activate() {
-        let tap = GestureEventTap { [weak self] action in
+        let tap = GestureEventTap(onLog: { [weak self] message in
+            self?.log(message)
+        }) { [weak self] action in
             guard let self = self, let browser = self.activeBrowser else { return }
             if self.tabBoundary.isAtEdge(for: action, pid: browser.pid) {
                 self.haptics.wallBump()
@@ -71,25 +75,57 @@ final class DaemonRunner {
         let nc = NSWorkspace.shared.notificationCenter
         let names: [NSNotification.Name] = [
             NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
             NSWorkspace.sessionDidBecomeActiveNotification,
         ]
         for name in names {
             let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                guard let self = self else { return }
-                self.gestureTap?.refresh()
-                self.workspaceMonitor?.start()
+                self?.handleSessionResume(reason: name.rawValue)
             }
             sessionObservers.append(obs)
+        }
+
+        let dnc = DistributedNotificationCenter.default()
+        let unlockObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleSessionResume(reason: "com.apple.screenIsUnlocked")
+        }
+        distributedObservers.append(unlockObs)
+    }
+
+    private func handleSessionResume(reason: String, attempt: Int = 1) {
+        refreshRetryWorkItem?.cancel()
+        refreshRetryWorkItem = nil
+
+        log("Session resume (\(reason)); refreshing event tap (attempt \(attempt)).")
+        let refreshed = gestureTap?.refresh() ?? false
+        workspaceMonitor?.start()
+
+        if !refreshed && attempt < 3 {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.handleSessionResume(reason: reason, attempt: attempt + 1)
+            }
+            refreshRetryWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
         }
     }
 
     private func shutdown() {
         log("TabSwipe daemon stopping.")
+        refreshRetryWorkItem?.cancel()
+        refreshRetryWorkItem = nil
         permissions.stopWaiting()
         for obs in sessionObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         sessionObservers.removeAll()
+        for obs in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        distributedObservers.removeAll()
         workspaceMonitor?.stop()
         gestureTap?.stop()
         NSApplication.shared.terminate(nil)

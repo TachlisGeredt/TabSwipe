@@ -15,6 +15,7 @@ final class GestureEventTap {
 
     private let recognizer: SwipeRecognizer
     private let onSwipe: (SwipeAction) -> Void
+    private let onLog: ((String) -> Void)?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -24,9 +25,11 @@ final class GestureEventTap {
 
     init(
         recognizer: SwipeRecognizer = SwipeRecognizer(),
+        onLog: ((String) -> Void)? = nil,
         onSwipe: @escaping (SwipeAction) -> Void
     ) {
         self.recognizer = recognizer
+        self.onLog = onLog
         self.onSwipe = onSwipe
     }
 
@@ -97,20 +100,26 @@ final class GestureEventTap {
         recreateTap(enabled: true)
     }
 
-    /// Rebuilds the underlying `CGEventTap` (useful after system wake or session switch).
-    func refresh() {
+    /// Rebuilds the underlying `CGEventTap` (useful after system wake, screen unlock, or session switch).
+    @discardableResult
+    func refresh() -> Bool {
         let shouldBeEnabled = isEnabled
-        recreateTap(enabled: shouldBeEnabled)
+        return recreateTap(enabled: shouldBeEnabled)
     }
 
-    private func recreateTap(enabled: Bool) {
+    @discardableResult
+    private func recreateTap(enabled: Bool) -> Bool {
         stop()
-        if start() {
+        guard start() else {
             isEnabled = enabled
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: enabled)
-            }
+            onLog?("Failed to recreate CGEventTap.")
+            return false
         }
+        isEnabled = enabled
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: enabled)
+        }
+        return true
     }
 
     func stop() {
@@ -131,6 +140,8 @@ final class GestureEventTap {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
+            onLog?("CGEventTap disabled by \(reason); re-enabling=\(isEnabled).")
             if isEnabled, let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
