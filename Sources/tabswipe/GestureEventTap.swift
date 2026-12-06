@@ -140,8 +140,11 @@ final class GestureEventTap {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            let reason = (type == .tapDisabledByTimeout) ? "timeout" : "userInput"
-            onLog?("CGEventTap disabled by \(reason); re-enabling=\(isEnabled).")
+            let isTimeout = (type == .tapDisabledByTimeout)
+            if isTimeout || isEnabled {
+                let reason = isTimeout ? "timeout" : "userInput"
+                onLog?("CGEventTap disabled by \(reason); re-enabling=\(isEnabled).")
+            }
             if isEnabled, let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }

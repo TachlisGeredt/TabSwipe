@@ -33,6 +33,7 @@ final class HapticFeedback {
     private var actuators: [CFTypeRef] = []
     private var lastWallBumpTime: TimeInterval = 0
     private let wallBumpCooldown: TimeInterval = 0.25
+    private let actuationQueue = DispatchQueue(label: "com.tabswipe.haptics", qos: .userInteractive)
 
     init(actuationID: Int32 = 3, wallActuationID: Int32 = 3) {
         self.actuationID = actuationID
@@ -49,25 +50,31 @@ final class HapticFeedback {
 
     /// Fires a single trackpad Taptic Engine click.
     func tap() {
-        performActuation(id: actuationID)
+        actuationQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.performActuation(id: self.actuationID)
+        }
     }
 
     /// Fires a rapid 3-click Taptic Engine burst to signify hitting the first or last tab.
     func wallBump() {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastWallBumpTime) >= wallBumpCooldown else { return }
-        lastWallBumpTime = now
+        actuationQueue.async { [weak self] in
+            guard let self = self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard (now - self.lastWallBumpTime) >= self.wallBumpCooldown else { return }
+            self.lastWallBumpTime = now
 
-        let burstCount = 3
-        let spacingSeconds = 0.025
-        for i in 0..<burstCount {
-            let delay = Double(i) * spacingSeconds
-            if i == 0 {
-                performActuation(id: wallActuationID)
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self = self else { return }
+            let burstCount = 3
+            let spacingSeconds = 0.025
+            for i in 0..<burstCount {
+                let delay = Double(i) * spacingSeconds
+                if i == 0 {
                     self.performActuation(id: self.wallActuationID)
+                } else {
+                    self.actuationQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self = self else { return }
+                        self.performActuation(id: self.wallActuationID)
+                    }
                 }
             }
         }
@@ -85,7 +92,9 @@ final class HapticFeedback {
         }
 
         // Safe public fallback.
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        DispatchQueue.main.async {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
     }
 
     private func loadMultitouchFramework() {

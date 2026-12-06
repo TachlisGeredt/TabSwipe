@@ -8,6 +8,7 @@ final class DaemonRunner {
     private let tabSwitcher = TabSwitcher()
     private let tabBoundary = BrowserTabBoundary()
     private let haptics = HapticFeedback()
+    private let actionQueue = DispatchQueue(label: "com.tabswipe.action", qos: .userInteractive)
     private var workspaceMonitor: WorkspaceMonitor?
     private var gestureTap: GestureEventTap?
     private var activeBrowser: ActiveBrowser?
@@ -15,6 +16,7 @@ final class DaemonRunner {
     private var sessionObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var refreshRetryWorkItem: DispatchWorkItem?
+    private var settleWorkItem: DispatchWorkItem?
 
     func run() {
         // Run as a completely invisible background agent (no Dock icon, no menu bar, no windows).
@@ -41,12 +43,15 @@ final class DaemonRunner {
             self?.log(message)
         }) { [weak self] action in
             guard let self = self, let browser = self.activeBrowser else { return }
-            if self.tabBoundary.isAtEdge(for: action, pid: browser.pid) {
-                self.haptics.wallBump()
-                return
+            self.actionQueue.async { [weak self] in
+                guard let self = self else { return }
+                if self.tabBoundary.isAtEdge(for: action, pid: browser.pid) {
+                    self.haptics.wallBump()
+                    return
+                }
+                self.tabSwitcher.perform(action, shortcuts: browser.shortcuts, targetPID: browser.pid)
+                self.haptics.tap()
             }
-            self.tabSwitcher.perform(action, shortcuts: browser.shortcuts, targetPID: browser.pid)
-            self.haptics.tap()
         }
 
         guard tap.start() else {
@@ -61,8 +66,17 @@ final class DaemonRunner {
 
         let monitor = WorkspaceMonitor { [weak self] browser in
             guard let self = self else { return }
+            let previous = self.activeBrowser
             self.activeBrowser = browser
             self.gestureTap?.setEnabled(browser != nil)
+
+            if previous != browser {
+                if let browser = browser {
+                    self.log("Focused browser: \(browser.localizedName) (\(browser.bundleIdentifier)); event tap enabled.")
+                } else if previous != nil {
+                    self.log("Focused app is not a supported browser; event tap disabled.")
+                }
+            }
         }
         workspaceMonitor = monitor
         monitor.start()
@@ -111,12 +125,27 @@ final class DaemonRunner {
             refreshRetryWorkItem = workItem
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
         }
+
+        // Schedule a settle pass after unlock/wake so frontmost app and WindowServer have stabilized.
+        if attempt == 1 {
+            settleWorkItem?.cancel()
+            let settle = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.log("Post-resume settle check; refreshing event tap and frontmost app.")
+                self.gestureTap?.refresh()
+                self.workspaceMonitor?.start()
+            }
+            settleWorkItem = settle
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: settle)
+        }
     }
 
     private func shutdown() {
         log("TabSwipe daemon stopping.")
         refreshRetryWorkItem?.cancel()
         refreshRetryWorkItem = nil
+        settleWorkItem?.cancel()
+        settleWorkItem = nil
         permissions.stopWaiting()
         for obs in sessionObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
