@@ -16,12 +16,16 @@ final class GestureEventTap {
     private let recognizer: SwipeRecognizer
     private let onSwipe: (SwipeAction) -> Void
     private let onLog: ((String) -> Void)?
+    private let stateLock = NSLock()
 
+    private var multitouchMonitor: MultitouchMonitor?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isEnabled = false
+    private var usingMultitouch = false
     private var isSuppressingGesture = false
     private var lastSuppressedTouchTime: TimeInterval = 0
+    private var currentTouchingCount = 0
 
     init(
         recognizer: SwipeRecognizer = SwipeRecognizer(),
@@ -31,6 +35,9 @@ final class GestureEventTap {
         self.recognizer = recognizer
         self.onLog = onLog
         self.onSwipe = onSwipe
+        self.multitouchMonitor = MultitouchMonitor(onLog: onLog) { [weak self] touches in
+            self?.handleMultitouchTouches(touches)
+        }
     }
 
     deinit {
@@ -79,15 +86,32 @@ final class GestureEventTap {
     /// Automatically recreates the event tap if macOS invalidated the underlying Mach port
     /// (e.g., after a reboot/login transition, sleep/wake, or lock screen).
     func setEnabled(_ enabled: Bool) {
-        isEnabled = enabled
         if !enabled {
-            recognizer.reset()
+            stateLock.lock()
+            isEnabled = false
+            usingMultitouch = false
             isSuppressingGesture = false
+            currentTouchingCount = 0
+            recognizer.reset()
+            stateLock.unlock()
+
+            // Stop outside stateLock so an in-flight contact callback cannot deadlock.
+            multitouchMonitor?.stop()
             if let tap = eventTap, CFMachPortIsValid(tap) {
                 CGEvent.tapEnable(tap: tap, enable: false)
             }
             return
         }
+
+        let startedMultitouch = multitouchMonitor?.start() ?? false
+
+        stateLock.lock()
+        isEnabled = true
+        usingMultitouch = startedMultitouch
+        isSuppressingGesture = false
+        currentTouchingCount = 0
+        recognizer.reset()
+        stateLock.unlock()
 
         if let tap = eventTap, CFMachPortIsValid(tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
@@ -100,10 +124,12 @@ final class GestureEventTap {
         recreateTap(enabled: true)
     }
 
-    /// Rebuilds the underlying `CGEventTap` (useful after system wake, screen unlock, or session switch).
+    /// Rebuilds the underlying `CGEventTap` and multitouch stream (useful after system wake or screen unlock).
     @discardableResult
     func refresh() -> Bool {
+        stateLock.lock()
         let shouldBeEnabled = isEnabled
+        stateLock.unlock()
         return recreateTap(enabled: shouldBeEnabled)
     }
 
@@ -111,13 +137,14 @@ final class GestureEventTap {
     private func recreateTap(enabled: Bool) -> Bool {
         stop()
         guard start() else {
+            stateLock.lock()
             isEnabled = enabled
+            stateLock.unlock()
             onLog?("Failed to recreate CGEventTap.")
             return false
         }
-        isEnabled = enabled
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: enabled)
+        if enabled {
+            setEnabled(true)
         }
         return true
     }
@@ -134,6 +161,39 @@ final class GestureEventTap {
         }
     }
 
+    private func handleMultitouchTouches(_ touches: [TouchPoint]) {
+        let liveFlags = CGEventSource.flagsState(.hidSystemState)
+        let commandOnly = isCommandOnly(liveFlags)
+        let now = ProcessInfo.processInfo.systemUptime
+
+        stateLock.lock()
+        guard isEnabled else {
+            stateLock.unlock()
+            return
+        }
+
+        currentTouchingCount = touches.count
+
+        guard commandOnly else {
+            recognizer.reset()
+            isSuppressingGesture = false
+            stateLock.unlock()
+            return
+        }
+
+        let result = recognizer.process(touches: touches, commandOnly: true, timestamp: now)
+        isSuppressingGesture = result.shouldSuppressSystemGesture
+        if result.shouldSuppressSystemGesture {
+            lastSuppressedTouchTime = now
+        }
+        let actions = result.actions
+        stateLock.unlock()
+
+        for action in actions {
+            onSwipe(action)
+        }
+    }
+
     private func handleEvent(
         proxy: CGEventTapProxy,
         type: CGEventType,
@@ -141,17 +201,26 @@ final class GestureEventTap {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let isTimeout = (type == .tapDisabledByTimeout)
-            if isTimeout || isEnabled {
+            stateLock.lock()
+            let enabled = isEnabled
+            stateLock.unlock()
+
+            if isTimeout || enabled {
                 let reason = isTimeout ? "timeout" : "userInput"
-                onLog?("CGEventTap disabled by \(reason); re-enabling=\(isEnabled).")
+                onLog?("CGEventTap disabled by \(reason); re-enabling=\(enabled).")
             }
-            if isEnabled, let tap = eventTap {
+            if enabled, let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
 
-        guard isEnabled else {
+        stateLock.lock()
+        let enabled = isEnabled
+        let multitouchActive = usingMultitouch
+        stateLock.unlock()
+
+        guard enabled else {
             return Unmanaged.passUnretained(event)
         }
 
@@ -162,22 +231,54 @@ final class GestureEventTap {
 
         if type == .flagsChanged {
             if !commandOnly {
+                stateLock.lock()
                 recognizer.reset()
                 isSuppressingGesture = false
+                stateLock.unlock()
             }
             return Unmanaged.passUnretained(event)
         }
 
         let now = ProcessInfo.processInfo.systemUptime
 
-        // Dock fluid gesture events (type 30) drive the live Desktop Space-sliding animation.
-        // Swallow them whenever ⌘ is held (and briefly after a suppressed gesture) so the
-        // desktop never starts sliding at all.
-        if type.rawValue == Self.dockControlEventTypeRawValue {
-            if commandOnly || isSuppressingGesture || (now - lastSuppressedTouchTime) < 0.30 {
-                return nil
+        if multitouchActive {
+            stateLock.lock()
+            let suppressing = isSuppressingGesture
+            let lastTime = lastSuppressedTouchTime
+            let touchCount = currentTouchingCount
+            stateLock.unlock()
+
+            let shouldSuppress = commandOnly || suppressing || (now - lastTime) < 0.30
+
+            // Dock fluid gesture events (type 30) drive the live Desktop Space-sliding animation.
+            if type.rawValue == Self.dockControlEventTypeRawValue {
+                return shouldSuppress ? nil : Unmanaged.passUnretained(event)
             }
-            return Unmanaged.passUnretained(event)
+
+            // Legacy 3-finger swipe event: swallow while exact ⌘ is held.
+            if type.rawValue == Self.swipeEventTypeRawValue {
+                return commandOnly ? nil : Unmanaged.passUnretained(event)
+            }
+
+            guard type.rawValue == Self.gestureEventTypeRawValue else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            // Preserve 2-finger pinch/zoom even while ⌘ is held.
+            if touchCount == 2 && !suppressing {
+                return Unmanaged.passUnretained(event)
+            }
+
+            return shouldSuppress ? nil : Unmanaged.passUnretained(event)
+        }
+
+        // Fallback path when MultitouchSupport touch streaming is unavailable.
+        // Dock fluid gesture events (type 30) drive the live Desktop Space-sliding animation.
+        if type.rawValue == Self.dockControlEventTypeRawValue {
+            stateLock.lock()
+            let shouldSuppress = commandOnly || isSuppressingGesture || (now - lastSuppressedTouchTime) < 0.30
+            stateLock.unlock()
+            return shouldSuppress ? nil : Unmanaged.passUnretained(event)
         }
 
         // Legacy 3-finger swipe event: swallow while exact ⌘ is held.
@@ -199,15 +300,17 @@ final class GestureEventTap {
         // payload. Swallow them immediately whenever ⌘ is held (and briefly after) so macOS never
         // starts sliding the desktop Space.
         if allTouches.isEmpty {
-            if commandOnly || isSuppressingGesture || (now - lastSuppressedTouchTime) < 0.30 {
-                return nil
-            }
-            return Unmanaged.passUnretained(event)
+            stateLock.lock()
+            let shouldSuppress = commandOnly || isSuppressingGesture || (now - lastSuppressedTouchTime) < 0.30
+            stateLock.unlock()
+            return shouldSuppress ? nil : Unmanaged.passUnretained(event)
         }
 
         guard commandOnly else {
+            stateLock.lock()
             recognizer.reset()
             isSuppressingGesture = false
+            stateLock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
@@ -215,13 +318,16 @@ final class GestureEventTap {
             TouchPoint(x: Double(touch.normalizedPosition.x), y: Double(touch.normalizedPosition.y))
         }
 
+        stateLock.lock()
         let result = recognizer.process(touches: touchingPoints, commandOnly: true, timestamp: now)
         isSuppressingGesture = result.shouldSuppressSystemGesture
         if result.shouldSuppressSystemGesture {
             lastSuppressedTouchTime = now
         }
+        let actions = result.actions
+        stateLock.unlock()
 
-        for action in result.actions {
+        for action in actions {
             onSwipe(action)
         }
 

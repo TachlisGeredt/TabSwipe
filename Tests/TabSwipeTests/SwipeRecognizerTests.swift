@@ -140,4 +140,30 @@ final class SwipeRecognizerTests: XCTestCase {
         XCTAssertEqual(afterReset.actions, [])
         XCTAssertTrue(afterReset.shouldSuppressSystemGesture)
     }
+
+    func testIncrementalFingerLandingAndLiftOffSequence() {
+        let recognizer = SwipeRecognizer()
+
+        // 0 -> 1 -> 2 fingers landing while Command is held
+        XCTAssertFalse(recognizer.process(touches: [TouchPoint(x: 0.55, y: 0.5)], commandOnly: true, timestamp: 1.00).shouldSuppressSystemGesture)
+        XCTAssertFalse(recognizer.process(touches: [TouchPoint(x: 0.55, y: 0.5), TouchPoint(x: 0.60, y: 0.5)], commandOnly: true, timestamp: 1.01).shouldSuppressSystemGesture)
+
+        // 3rd finger lands -> anchor set
+        let anchor = recognizer.process(touches: threeFingers(x: 0.60), commandOnly: true, timestamp: 1.02)
+        XCTAssertEqual(anchor.actions, [])
+        XCTAssertTrue(anchor.shouldSuppressSystemGesture)
+
+        // Horizontal scrub left -> nextTab
+        let swipe = recognizer.process(touches: threeFingers(x: 0.55), commandOnly: true, timestamp: 1.25)
+        XCTAssertEqual(swipe.actions, [.nextTab])
+        XCTAssertTrue(swipe.shouldSuppressSystemGesture)
+
+        // 3 -> 2 -> 0 fingers lifting off -> resets cleanly for next gesture
+        XCTAssertFalse(recognizer.process(touches: [TouchPoint(x: 0.50, y: 0.5), TouchPoint(x: 0.55, y: 0.5)], commandOnly: true, timestamp: 1.26).shouldSuppressSystemGesture)
+        XCTAssertFalse(recognizer.process(touches: [], commandOnly: true, timestamp: 1.27).shouldSuppressSystemGesture)
+
+        _ = recognizer.process(touches: threeFingers(x: 0.50), commandOnly: true, timestamp: 1.40)
+        let secondSwipe = recognizer.process(touches: threeFingers(x: 0.55), commandOnly: true, timestamp: 1.65)
+        XCTAssertEqual(secondSwipe.actions, [.previousTab])
+    }
 }

@@ -113,7 +113,21 @@ do {
     expect(r.process(touches: threeFingers(x: 0.70, y: 0.60), commandOnly: true, timestamp: 1.2).actions.isEmpty, "Subsequent drift ignored")
 }
 
-// 9. BrowserRegistry matching & shortcuts
+// 9. Incremental finger landing & lift-off sequence (matching raw MultitouchSupport frames)
+do {
+    let r = SwipeRecognizer()
+    expect(!r.process(touches: [TouchPoint(x: 0.55, y: 0.5)], commandOnly: true, timestamp: 1.00).shouldSuppressSystemGesture, "1 finger landing does not suppress")
+    expect(!r.process(touches: [TouchPoint(x: 0.55, y: 0.5), TouchPoint(x: 0.60, y: 0.5)], commandOnly: true, timestamp: 1.01).shouldSuppressSystemGesture, "2 fingers landing does not suppress")
+    let anchor = r.process(touches: threeFingers(x: 0.60), commandOnly: true, timestamp: 1.02)
+    expect(anchor.actions.isEmpty && anchor.shouldSuppressSystemGesture, "3rd finger landing sets anchor")
+    expect(r.process(touches: threeFingers(x: 0.55), commandOnly: true, timestamp: 1.25).actions == [.nextTab], "3-finger scrub left fires nextTab")
+    expect(!r.process(touches: [TouchPoint(x: 0.50, y: 0.5), TouchPoint(x: 0.55, y: 0.5)], commandOnly: true, timestamp: 1.26).shouldSuppressSystemGesture, "Lifting to 2 fingers resets")
+    expect(!r.process(touches: [], commandOnly: true, timestamp: 1.27).shouldSuppressSystemGesture, "Lifting to 0 fingers stays reset")
+    _ = r.process(touches: threeFingers(x: 0.50), commandOnly: true, timestamp: 1.40)
+    expect(r.process(touches: threeFingers(x: 0.55), commandOnly: true, timestamp: 1.65).actions == [.previousTab], "Next 3-finger swipe fires previousTab")
+}
+
+// 10. BrowserRegistry matching & shortcuts
 do {
     expect(BrowserRegistry.isSupportedBrowser("com.apple.Safari"), "Safari supported")
     expect(BrowserRegistry.isSupportedBrowser("com.google.Chrome"), "Chrome supported")

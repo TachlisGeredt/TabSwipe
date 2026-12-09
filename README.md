@@ -7,7 +7,7 @@ To this end, I made a macOS utility that lets you use the 3-finger swipe to move
 ## Features
 
 - **Zero UI, zero config files, zero dependencies** — pure native Swift LaunchAgent daemon (~3–6 MB RAM, ~0.0% idle CPU).
-- **Browser-only activation** — listens for active-app changes via `NSWorkspace` (zero polling) and **disables its event tap completely** whenever a non-browser app is focused.
+- **Browser-only activation** — listens for active-app changes via `NSWorkspace` (zero polling) and **disables its event tap and touch stream completely** whenever a non-browser app is focused.
 - **Continuous scrubbing with Taptic Engine clicks**:
   - Hold **⌘** (Left or Right, no other modifiers) + **3-finger swipe left** → move to the right (next tab, matching macOS Spaces natural direction).
   - Hold **⌘** + **3-finger swipe right** → move to the left (previous tab).

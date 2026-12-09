@@ -21,6 +21,7 @@ Sources/
     ├── DaemonRunner.swift              # Main lifecycle coordinator & signal handling
     ├── WorkspaceMonitor.swift          # Event-driven frontmost-app browser detector
     ├── GestureEventTap.swift           # CGEventTap (type 29, 30 & 31 + flagsChanged)
+    ├── MultitouchMonitor.swift         # Direct MultitouchSupport touch stream (NSEvent fallback)
     ├── TabSwitcher.swift               # Synthesizes CGEvent keystrokes to browser PID
     ├── BrowserTabBoundary.swift        # O(1) AXUIElement first/last tab edge detector
     ├── HapticFeedback.swift            # Dynamic MTActuator Taptic Engine click & wall-bump burst
@@ -57,5 +58,6 @@ No full Xcode installation is required — Apple Command Line Tools (`swiftc`) i
 
 - **Memory safety in `CGEventTapCallBack`**: Always return `Unmanaged.passUnretained(event)` when passing an event through (returning `passRetained` leaks every event).
 - **Space-switch suppression**: macOS emits raw touch frames on `CGEventType(rawValue: 29)` AND Dock fluid Space-sliding events on `CGEventType(rawValue: 30)` (plus synthesized empty-touch packets on `29`), often with `event.flags == 0`. Always read live modifier flags via `CGEventSource.flagsState(.hidSystemState)` and return `nil` on both `30` and `29` while suppressing a `⌘` + 3-finger gesture.
+- **Direct hardware touch stream**: `MultitouchMonitor` reads raw trackpad contacts via `MTRegisterContactFrameCallbackWithRefcon` (only while a supported browser is focused) so `SwipeRecognizer` stays immune to `NSEvent(cgEvent:)` touch cache staleness after sleep/wake in headless `.prohibited` daemons, with `NSEvent(cgEvent:)` retained as an automatic fallback.
 - **Event tap timeout recovery**: Always handle `.tapDisabledByTimeout` and `.tapDisabledByUserInput` by re-enabling the tap only when `isEnabled == true`.
 - **Accessibility after rebuild**: `tabswipe install` signs `~/.local/bin/tabswipe` with a local `TabSwipe` Keychain certificate (or `TABSWIPE_CODESIGN_IDENTITY`) if present so macOS preserves Accessibility permission across rebuilds; otherwise it falls back to ad-hoc signing, which requires removing (`−`) and re-adding (`+`) `tabswipe` in Accessibility after a rebuild.
